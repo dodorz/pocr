@@ -215,6 +215,14 @@ bool DownloadModels(const fs::path &models_dir, const std::string &size) {
                  "download directory.\n";
     return false;
   }
+  std::error_code dir_error;
+  fs::create_directories(models_dir, dir_error);
+  if (!fs::is_directory(models_dir)) {
+    std::cerr << "error: cannot create model directory: " << models_dir;
+    if (dir_error) std::cerr << " (" << dir_error.message() << ")";
+    std::cerr << "\n";
+    return false;
+  }
   const std::string base_url =
       "https://paddle-model-ecology.bj.bcebos.com/"
       "paddlex/official_inference_model/paddle3.0.0/";
@@ -229,12 +237,16 @@ bool DownloadModels(const fs::path &models_dir, const std::string &size) {
                                  " " + url_arg;
     if (std::system(download.c_str()) != 0) {
       std::cerr << "error: failed to download " << name << "\n";
+      std::error_code ignored;
+      fs::remove(archive, ignored);  // drop the partial archive
       return false;
     }
     const std::string extract = "tar.exe -xf " + archive_arg + " -C \"" +
                                 models_dir.string() + "\"";
     if (std::system(extract.c_str()) != 0) {
       std::cerr << "error: failed to extract " << name << "\n";
+      std::error_code ignored;
+      fs::remove(archive, ignored);
       return false;
     }
     if (!fs::is_directory(model_dir)) {

@@ -59,9 +59,9 @@ DEFINE_double(pdf_scale, 2.0, "PDF page render scale (1.0-4.0).");
 // the pipeline configuration says". PP-OCRv6 detection models expect the long
 // side of the page to be about 960px, otherwise the detector runs far outside
 // its training scale and the detected boxes lose the beginning of the lines.
-DEFINE_int(det_limit_side_len, 0,
-           "Text detection input size limit (0 = pipeline config, "
-           "PP-OCRv6 wants 960).");
+DEFINE_int32(det_limit_side_len, 0,
+             "Text detection input size limit (0 = pipeline config, "
+             "PP-OCRv6 wants 960).");
 DEFINE_string(det_limit_type, "",
               "Text detection size limit type: max / min "
               "(empty = pipeline config).");

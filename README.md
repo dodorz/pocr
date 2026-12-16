@@ -35,7 +35,8 @@ scripts\test.bat           :: 阅读顺序算法单元测试（只需 MSVC，不
 ## CI / 发布
 
 GitHub Actions（`.github/workflows/build.yml`）：push 到 main 先跑阅读顺序单元测试，再自动构建 + 冒烟测试，并把
-`pocr.exe` 与全部运行库打包为 `pocr-win-x64.7z` 上传为 artifact；打 `v*` tag 时自动发布到 GitHub Release。
+`pocr.exe` 与全部运行库打包为 `pocr-win-x64.7z` 上传为 artifact；打版本标签（纯数字，如 `0.1.4`，
+不带 `v` 前缀）时自动发布到 GitHub Release。老的 `v0.1.x` 标签不参与 changelog 计算。
 
 ## 用法
 

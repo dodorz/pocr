@@ -91,6 +91,9 @@ jobs:
             $range = $current
           }
           $raw = git --no-pager log --pretty=format:'%s%x1f%b%x1e' $range | Out-String
+          # %x1f separates the subject from the body: turn it into a newline so
+          # the separator never leaks into the release notes.
+          $raw = $raw -replace [string][char]0x1f, "`n"
           $entries = @($raw -split [char]0x1e |
             ForEach-Object { $_.Trim() } |
             Where-Object { $_ -ne '' })

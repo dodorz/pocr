@@ -8,6 +8,7 @@
 - 输入：图片文件 / PDF 文件 / 目录（递归收集 `png jpg jpeg bmp webp tif tiff` + `pdf`），支持一次传多个
 - 识别剪贴板图片（`--clipboard`），并把识别文本写入剪贴板（`--to-clipboard`）
 - 输出：每个输入一个 `<名字>.txt`，或 `--merge` 合并为单个 `pocr_output.txt`
+- **阅读顺序重建**：按检测框几何做递归 XY-cut，多栏/图文混排页面按“栏”输出，不再逐行交错
 - 模型档位：`--model tiny|small|medium`（PP-OCRv6），辅助模型 PP-LCNet 方向分类 / UVDoc 矫正
 - 批量场景模型只加载一次（进程内单例引擎）
 
@@ -25,6 +26,7 @@ scripts\fetch_src.bat      :: 拉取官方 PaddleOCR cpp_infer 源码到 vendor/
 scripts\fetch_deps.bat     :: 下载 Paddle Inference 3.3.1 / OpenCV 4.11.0 / PDFium 到 third_party/
 scripts\fetch_models.bat   :: 下载 PP-OCRv6 系列 + 辅助模型到 models/
 scripts\build.bat          :: 自动定位 MSVC（vswhere）+ CMake(Ninja) 构建，产物 build\pocr.exe
+scripts\test.bat           :: 阅读顺序算法单元测试（只需 MSVC，不需要模型/三方库）
 ```
 
 > 依赖与模型体积较大（约 1.5GB），首次下载需要一些时间；之后全部离线可用。
@@ -32,7 +34,7 @@ scripts\build.bat          :: 自动定位 MSVC（vswhere）+ CMake(Ninja) 构�
 
 ## CI / 发布
 
-GitHub Actions（`.github/workflows/build.yml`）：push 到 main 自动构建 + 冒烟测试，并把
+GitHub Actions（`.github/workflows/build.yml`）：push 到 main 先跑阅读顺序单元测试，再自动构建 + 冒烟测试，并把
 `pocr.exe` 与全部运行库打包为 `pocr-win-x64.7z` 上传为 artifact；打 `v*` tag 时自动发布到 GitHub Release。
 
 ## 用法
@@ -99,6 +101,50 @@ pocr --download-models --model-size all --download-dir cwd
 | `--no-unwarp` | 关闭 UVDoc 文档矫正 | 关 |
 | `--no-textline-orientation` | 关闭文本行方向分类 | 关 |
 | `--debug-dir DIR` | 导出检测框与每行裁剪图（排查用） | 关 |
+| `--reading-order` | 阅读顺序：`xycut` / `row` / `cols:N`（见下） | `xycut` |
+
+### 多栏页面（逐行交错 → 按栏输出）
+
+上游检测器只按检测框的 `top`（同高再比 `left`）排序，所以三栏页面会被拆成
+“左-中-右”逐行交错，而且同一视觉行里三栏的先后顺序还会因为基线差几像素而随机翻转。
+pocr 在写 txt 之前会用检测框坐标重建阅读顺序（`src/reading_order.cpp`）：
+
+1. 先找**贯通整幅的横向空白带**，把页面切成上下若干“区域”（例如插图带 / 正文带）；
+2. 再在每个区域内找**纵向空白沟**，切成栏；两个方向的空白都按宽度择优（但优先切栏，
+   避免把某一栏内部的段落间距当成版面分栏）；
+3. 分到只剩单栏的叶子区域，按行聚类（容差 = 0.5×行高）后自左向右排序——
+   这一条同时修掉了单栏页面里同一行内部的错序。
+
+以《纽约客》三栏页（左上角插图 + 插图说明 + 右侧通栏正文）的真实比例构造的
+单元测试版面，重排后的顺序为：
+
+```
+CAPTION / SIGN ← 插图说明与署名（该带内最左侧的块）
+T1..T21        ← 上半部右栏正文（故事接续）
+BL1..BL21, BM1..BM21, BR1..BR21   ← 下半部三栏，按栏输出
+```
+
+注意：插图说明、署名这类不属于正文流的块，是按“它属于哪条横贯空白带”定位的，
+可能排在带内正文之前或之后（真实页面上取决于它与正文列的空白宽度）；关键是不再
+把三栏拆成逐行交错。
+
+`--reading-order` 可选的取值：
+
+| 取值 | 行为 |
+|---|---|
+| `xycut`（默认） | 自动版面分析（上面的算法） |
+| `row` | 旧行为：逐行输出（`top` 优先），多栏页面会交错 |
+| `cols:N` | 手工指定 N 栏：按内容 x 范围等分 N 条带（1 ≤ N ≤ 32）；自动分析判不出来时的兜底，结果比自动分析“规矩但也更粗” |
+
+```bat
+pocr page.jpg                        :: 自动按栏输出
+pocr page.jpg --reading-order row    :: 回退到逐行交错（旧行为）
+pocr page.jpg --reading-order cols:3 :: 明确按三栏切分
+```
+
+自动分析判断失误的典型情形：栏间距比栏内段落间距还窄、或者插图说明/通栏小标题
+横跨在栏间把栏“连通”了。此时 `--debug-dir` 导出的 tsv 里有每行的坐标和最终
+`read_order` 排名，可以对着改 `cols:N` 或 `--det-*` 参数。
 
 ### 行首字符丢失（每行开头少几个字）
 
@@ -117,6 +163,8 @@ pocr image.png --debug-dir dbg        :: 导出每行裁剪图 + 坐标/文本 t
 - 裁剪图里已经没有行首字符 → 问题在检测（调 `--det-limit-side-len` / `--det-thresh` /
   `--det-box-thresh` / `--det-unclip-ratio`）
 - 裁剪图完整但文本缺字 → 问题在识别（换 `--model medium` 试试）
+- 输出顺序不对 → 看 tsv 里的 `read_order` 列，必要时用 `--reading-order cols:N`
+  （见上一节的“多栏页面”）
 
 也可以直接关掉文档矫正再看：
 
@@ -132,8 +180,11 @@ pocr/
 ├── CMakeLists.txt          # 复用官方 cpp_infer 源码 + 本项目 CLI
 ├── src/
 │   ├── main.cpp            # CLI 入口：输入收集 / 输出 / 剪贴板调度
+│   ├── reading_order.*     # 阅读顺序重建（递归 XY-cut，纯 std）
 │   ├── pdf_reader.*        # PDFium 逐页渲染
 │   └── clipboard.*         # Win32 剪贴板（读图 / 写文本）
+├── tests/
+│   └── reading_order_test.cpp  # 阅读顺序回归测试（scripts\test.bat）
 ├── vendor/ppocr_upstream/  # 官方 PaddleOCR cpp_infer（Apache-2.0，含三处补丁）
 ├── configs/OCR.yaml        # pocr 自带的流水线配置（PP-OCRv6 检测参数）
 ├── scripts/                # fetch_deps / fetch_models / build

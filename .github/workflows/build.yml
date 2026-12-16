@@ -28,6 +28,10 @@ jobs:
           restore-keys: |
             pocr-deps-
 
+      - name: Reading order unit test
+        shell: cmd
+        run: scripts\test.bat
+
       - name: Fetch upstream source (official cpp_infer)
         shell: cmd
         run: scripts\fetch_src.bat

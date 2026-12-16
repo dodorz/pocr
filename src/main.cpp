@@ -28,6 +28,7 @@
 
 #include "clipboard.h"
 #include "pdf_reader.h"
+#include "reading_order.h"
 #include "src/api/pipelines/ocr.h"
 #include "src/pipelines/ocr/result.h"
 #include "src/utils/args.h"
@@ -78,6 +79,12 @@ DEFINE_bool(no_textline_orientation, false,
 DEFINE_string(debug_dir, "",
               "Write the detected boxes and the cropped text lines into this "
               "directory.");
+// Reading order. The detector only sorts boxes top-to-bottom, which turns a
+// multi-column page into a line-by-line interleaving of the columns; the
+// default rebuilds the order from the box geometry (recursive XY-cut).
+DEFINE_string(reading_order, "xycut",
+              "Reading order: xycut (auto layout analysis) / row (legacy "
+              "top-to-bottom, interleaves columns) / cols:N (force N columns).");
 
 // Single-letter aliases
 DEFINE_bool(c, false, "Alias for --clipboard");
@@ -395,7 +402,8 @@ std::unordered_map<std::string, std::string> BuildPipelineConfig(
 // it possible to tell whether characters are lost during detection (the crop
 // is already missing them) or during recognition.
 void DumpDebugOutput(const std::string &dir, const std::string &name,
-                      const OCRPipelineResult &res) {
+                     const OCRPipelineResult &res,
+                     const std::vector<size_t> &order) {
   std::error_code ec;
   fs::create_directories(dir, ec);
   if (ec) {
@@ -405,8 +413,13 @@ void DumpDebugOutput(const std::string &dir, const std::string &name,
   const cv::Mat &image = res.doc_preprocessor_res.output_image;
   if (image.empty()) return;
 
+  std::vector<int> rank(res.rec_texts.size(), -1);
+  for (size_t i = 0; i < order.size(); ++i) {
+    if (order[i] < rank.size()) rank[order[i]] = static_cast<int>(i);
+  }
+
   std::ostringstream table;
-  table << "index\tleft\ttop\tright\tbottom\tscore\ttext\n";
+  table << "index\tread_order\tleft\ttop\tright\tbottom\tscore\ttext\n";
   for (size_t i = 0; i < res.rec_boxes.size() && i < res.rec_texts.size(); ++i) {
     const std::array<float, 4> &box = res.rec_boxes[i];
     const int left = std::max(0, static_cast<int>(std::lround(box[0])));
@@ -420,7 +433,8 @@ void DumpDebugOutput(const std::string &dir, const std::string &name,
         name + "_" + std::to_string(i) + "_" +
         std::to_string(left) + "-" + std::to_string(top) + ".png";
     cv::imwrite((fs::path(dir) / file).string(), crop);
-    table << i << "\t" << left << "\t" << top << "\t" << right << "\t" << bottom
+    table << i << "\t" << rank[i] << "\t" << left << "\t" << top << "\t" << right
+          << "\t" << bottom
           << "\t" << (i < res.rec_scores.size() ? res.rec_scores[i] : 0.0f) << "\t"
           << res.rec_texts[i] << "\n";
   }
@@ -457,7 +471,8 @@ void PrintHelp() {
       << "  --det-unclip-ratio F        Detection box expansion ratio\n"
       << "  --no-unwarp                 Disable the UVDoc unwarping preprocessor\n"
       << "  --no-textline-orientation   Disable the text line orientation model\n"
-      << "  --debug-dir DIR             Dump detected boxes and cropped lines\n\n"
+      << "  --debug-dir DIR             Dump detected boxes and cropped lines\n"
+      << "  --reading-order MODE        xycut (default) / row / cols:N\n\n"
       << "Short options:\n"
       << "  -c  same as --clipboard\n"
       << "  -t  same as --to-clipboard\n"
@@ -612,11 +627,40 @@ void ExpandInputs(const std::vector<std::string> &raw_inputs,
   }
 }
 
-std::vector<std::string> ResultLines(const OCRPipelineResult &res) {
+// Returns the indices of res.rec_texts in reading order. Without usable boxes
+// the engine order (already top-to-bottom) is kept.
+std::vector<size_t> ReadingOrderIndices(const OCRPipelineResult &res) {
+  std::vector<size_t> order;
+  const size_t count = res.rec_texts.size();
+  if (res.rec_boxes.size() < count) {
+    for (size_t i = 0; i < count; ++i) order.push_back(i);
+    return order;
+  }
+
+  std::vector<pocr::TextLine> lines;
+  lines.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const std::array<float, 4> &box = res.rec_boxes[i];
+    lines.push_back({box[0], box[1], box[2], box[3], res.rec_texts[i]});
+  }
+
+  std::string error;
+  order = pocr::ReorderTextLines(lines, FLAGS_reading_order, &error);
+  if (!error.empty()) {
+    std::cerr << "[warn] pocr: reading order: " << error
+              << "; using the automatic layout analysis\n";
+  }
+  return order;
+}
+
+std::vector<std::string> ResultLines(const OCRPipelineResult &res,
+                                     const std::vector<size_t> &order) {
   std::vector<std::string> lines;
-  lines.reserve(res.rec_texts.size());
-  for (const auto &t : res.rec_texts) {
-    if (!t.empty()) lines.push_back(t);
+  lines.reserve(order.size());
+  for (const size_t index : order) {
+    if (index >= res.rec_texts.size()) continue;
+    if (res.rec_texts[index].empty()) continue;
+    lines.push_back(res.rec_texts[index]);
   }
   return lines;
 }
@@ -739,11 +783,12 @@ int main(int argc, char *argv[]) {
     auto *ocr_res = dynamic_cast<OCRResult *>(results[i].get());
     if (!ocr_res) continue;
     const OCRPipelineResult &res = ocr_res->GetResult();
-    items.push_back({display[i], ResultLines(res)});
+    const std::vector<size_t> order = ReadingOrderIndices(res);
+    items.push_back({display[i], ResultLines(res, order)});
     if (!FLAGS_debug_dir.empty()) {
       std::string name = fs::path(display[i]).stem().string();
       if (name.empty()) name = "input";
-      DumpDebugOutput(FLAGS_debug_dir, name, res);
+      DumpDebugOutput(FLAGS_debug_dir, name, res, order);
     }
   }
 

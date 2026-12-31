@@ -73,6 +73,9 @@ jobs:
           & .\build\pocr.exe -M tiny test.png
           if (-not (Test-Path test.txt)) { throw 'smoke test failed: no output file' }
           Get-Content test.txt
+          & .\build\pocr.exe -M tiny 'https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/general_ocr_001.png'
+          if (-not (Test-Path general_ocr_001.txt)) { throw 'URL smoke test failed: no output file' }
+          Get-Content general_ocr_001.txt
 
       - name: Generate release changelog
         id: changelog

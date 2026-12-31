@@ -1,11 +1,11 @@
 # pocr · 飞墨
 
 基于 **PaddleOCR 3.x（PP-OCRv6）官方 C++ 推理源码**的 Windows OCR 命令行工具。
-纯本地离线识别，CPU 运行，默认使用 `small` 档模型（可切换 `tiny` / `medium`）。
+模型推理全部在本地完成，CPU 运行，默认使用 `small` 档模型（可切换 `tiny` / `medium`）。
 
 ## 功能
 
-- 输入：图片文件 / PDF 文件 / 目录（递归收集 `png jpg jpeg bmp webp tif tiff` + `pdf`），支持一次传多个
+- 输入：图片文件 / PDF 文件 / 目录（递归收集 `png jpg jpeg bmp webp tif tiff` + `pdf`）/ 图片 URL（`http://` 或 `https://`），支持一次传多个
 - 识别剪贴板图片（`--clipboard`），并把识别文本写入剪贴板（`--to-clipboard`）
 - 输出：每个输入一个 `<名字>.txt`，或 `--merge` 合并为单个 `pocr_output.txt`
 - **阅读顺序重建**：按检测框几何做递归 XY-cut，多栏/图文混排页面按“栏”输出，不再逐行交错
@@ -45,10 +45,28 @@ pocr <image.png>                       :: 识别单张图，输出同目录 <nam
 pocr <file.pdf>                        :: 识别 PDF（逐页渲染）
 pocr <dir>                             :: 递归识别目录内所有图片和 PDF
 pocr a.png b.pdf C:\docs\              :: 一次传多个输入
+pocr https://example.com/scan.png      :: 直接识别图片 URL（HTTP/HTTPS）
 pocr <dir> --merge --out out\          :: 合并结果到 out\pocr_output.txt
 pocr --clipboard                       :: 识别剪贴板图片
 pocr --clipboard --to-clipboard        :: 识别剪贴板图片并把文本写回剪贴板
 ```
+
+### 图片 URL
+
+位置参数可以直接是 `http://` 或 `https://` 开头的图片 URL，和本地文件、目录混用：
+
+```bat
+pocr https://example.com/scan.png       :: 结果写到当前工作目录 scan.txt
+pocr https://example.com/a.png b.png    :: URL 与本地文件可混合
+pocr https://example.com/scan           :: 没有扩展名也行，按响应内容识别格式
+pocr <url> --out out\                   :: 指定输出目录
+pocr <url> --merge                      :: 合并输出
+```
+
+- 使用 Windows 自带的 WinHTTP，自动跟随重定向（例如 http → https、CDN 跳转），并校验 HTTPS 证书
+- 图片格式按响应内容嗅探，因此 URL 不一定需要扩展名；单个响应上限 256 MB
+- 未指定 `--out` 时，URL 结果写到当前工作目录（以 URL 的最后一段文件名作为 `<名字>.txt`，
+  查询串会被忽略）；下载超时 15 秒连接 / 60 秒接收
 
 ### 短参数
 
@@ -87,7 +105,7 @@ pocr --download-models --model-size all --download-dir cwd
 | `--download-dir` | 下载位置：`localappdata` / `cwd` / 自定义路径 | `localappdata` |
 | `--pipeline-config FILE` | OCR 流水线配置；默认随程序位于 `configs\OCR.yaml` | 自动 |
 | `--lang` | 识别语言（`ch` / `en` / ...） | `ch` |
-| `--out DIR` | 输出目录 | 与输入同目录 |
+| `--out DIR` | 输出目录（URL 输入的默认目录为当前工作目录） | 与输入同目录 |
 | `--merge` | 合并为单个 txt | 关 |
 | `--clipboard` | 从剪贴板读图 | 关 |
 | `--to-clipboard` | 结果写入剪贴板 | 关 |
@@ -181,6 +199,7 @@ pocr/
 ├── CMakeLists.txt          # 复用官方 cpp_infer 源码 + 本项目 CLI
 ├── src/
 │   ├── main.cpp            # CLI 入口：输入收集 / 输出 / 剪贴板调度
+│   ├── url_reader.*        # 图片 URL 下载（WinHTTP，HTTP/HTTPS）
 │   ├── reading_order.*     # 阅读顺序重建（递归 XY-cut，纯 std）
 │   ├── pdf_reader.*        # PDFium 逐页渲染
 │   └── clipboard.*         # Win32 剪贴板（读图 / 写文本）
@@ -205,6 +224,9 @@ pocr/
 - **oneDNN 默认关闭**：Paddle 3.3.1 的 oneDNN 后端对 PP-OCRv6 模型存在兼容问题（`ConvertPirAttribute2RuntimeAttribute` 不支持），纯 paddle 后端稳定；`--mkldnn` 可尝试开启
 - 构建必须整体 `/MT`（Paddle 预编译静态三方库是 /MT），与 `paddle_inference.dll`（自带 /MD CRT）共存
 - 剪贴板识别未指定 `--out` 时，结果写入 Windows“文档”目录（通过 `SHGetKnownFolderPath(FOLDERID_Documents)` 获取）。
+- **URL 输入**使用 WinHTTP（`winhttp.lib`，系统自带），因此发布包不需要额外的 DLL；HTTPS 证书由
+  Schannel 校验，重定向默认跟随。URL 下载到临时目录后走与本地图片相同的流水线，识别结束自动清理
+  （`PCOR_KEEP_TMP=1` 同样可保留下载结果排查）。
 - PDF 页渲染到系统临时目录，识别后自动清理（`PCOR_KEEP_TMP=1` 可保留排查）
 
 ## License

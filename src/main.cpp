@@ -29,6 +29,7 @@
 #include "clipboard.h"
 #include "pdf_reader.h"
 #include "reading_order.h"
+#include "url_reader.h"
 #include "src/api/pipelines/ocr.h"
 #include "src/pipelines/ocr/result.h"
 #include "src/utils/args.h"
@@ -110,6 +111,44 @@ bool HasExt(const std::string &path, const std::vector<std::string> &exts) {
     if (ext == e) return true;
   }
   return false;
+}
+
+bool IsUrl(const std::string &input) {
+  const std::string lower = ToLower(input);
+  return lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0;
+}
+
+// Derives a safe output file stem from an image URL, e.g.
+// https://host/a/scan.png?size=2 -> scan
+std::string UrlStem(const std::string &url) {
+  std::string path = url;
+  const size_t scheme_end = path.find("://");
+  if (scheme_end != std::string::npos) path.erase(0, scheme_end + 3);
+  const size_t query = path.find_first_of("?#");
+  if (query != std::string::npos) path.erase(query);
+  while (!path.empty() && (path.back() == '/' || path.back() == '\\')) {
+    path.pop_back();
+  }
+  // Parse the last segment manually: std::filesystem::path applies Windows
+  // drive-letter rules to strings like host:port/...
+  const size_t slash = path.find_last_of("/\\");
+  const std::string name =
+      slash == std::string::npos ? path : path.substr(slash + 1);
+  const size_t dot = name.find_last_of('.');
+  std::string stem = dot == std::string::npos ? name : name.substr(0, dot);
+  // Percent-encoded bytes stay as-is; strip anything Windows cannot store.
+  const std::string invalid = "<>:\"/\\|?*";
+  for (auto &c : stem) {
+    if (static_cast<unsigned char>(c) < 0x20 ||
+        invalid.find(c) != std::string::npos) {
+      c = '_';
+    }
+  }
+  while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.')) {
+    stem.pop_back();
+  }
+  if (stem.empty() || stem == "." || stem == "..") stem = "url";
+  return stem;
 }
 
 std::string ModelDir(const std::string &root, const std::string &name) {
@@ -446,7 +485,7 @@ void PrintHelp() {
   std::cout
       << "pocr - local OCR command-line tool\n\n"
       << "Usage:\n"
-      << "  pocr [options] <image|pdf|dir> [more inputs...]\n"
+      << "  pocr [options] <image|pdf|dir|url> [more inputs...]\n"
       << "  pocr [options] --clipboard\n\n"
       << "Options:\n"
       << "  --model tiny|small|medium   OCR model tier (default: small)\n"
@@ -481,6 +520,7 @@ void PrintHelp() {
       << "  -ct / -cmt  short boolean options can be combined\n\n"
       << "Examples:\n"
       << "  pocr image.png\n"
+      << "  pocr https://example.com/scan.png\n"
       << "  pocr -ct\n"
       << "  pocr -M tiny image.png --out results\n"
       << "  pocr folder --merge --out results\n"
@@ -581,6 +621,22 @@ void ExpandInputs(const std::vector<std::string> &raw_inputs,
                   std::vector<std::string> &out_display,
                   fs::path &tmp_dir) {
   for (const auto &raw : raw_inputs) {
+    if (IsUrl(raw)) {
+      cv::Mat img;
+      std::string error;
+      if (!UrlDownloadImage(raw, img, &error)) {
+        std::cerr << "[warn] pocr: failed to download " << raw << ": "
+                  << error << "\n";
+        continue;
+      }
+      const std::string tmp =
+          SaveTempImage(img, tmp_dir,
+                        "url_" + std::to_string(out_images.size()) + ".png");
+      out_images.push_back(tmp);
+      out_display.push_back(raw);
+      continue;
+    }
+
     fs::path p(raw);
     std::error_code ec;
     if (fs::is_directory(p, ec)) {
@@ -676,7 +732,7 @@ bool WriteTextFile(const std::string &path, const std::string &content) {
 
 int main(int argc, char *argv[]) {
   gflags::SetUsageMessage(
-      "pocr [options] <image|pdf|dir> [more inputs...]\n"
+      "pocr [options] <image|pdf|dir|url> [more inputs...]\n"
       "  OCR via PaddleOCR 3.x (PP-OCRv6). "
       "Outputs one .txt per input, or one merged file with --merge.\n"
       "  -c          read image from clipboard (--clipboard)\n"
@@ -722,7 +778,7 @@ int main(int argc, char *argv[]) {
     raw_inputs.push_back("");  // sentinel for clipboard
   }
   if (raw_inputs.empty()) {
-    std::cerr << "usage: pocr <image|pdf|dir> [--model=tiny|small|medium]\n"
+    std::cerr << "usage: pocr <image|pdf|dir|url> [--model=tiny|small|medium]\n"
                  "       pocr --clipboard [--to-clipboard]\n";
     return 1;
   }
@@ -786,7 +842,9 @@ int main(int argc, char *argv[]) {
     const std::vector<size_t> order = ReadingOrderIndices(res);
     items.push_back({display[i], ResultLines(res, order)});
     if (!FLAGS_debug_dir.empty()) {
-      std::string name = fs::path(display[i]).stem().string();
+      std::string name = IsUrl(display[i])
+                             ? UrlStem(display[i])
+                             : fs::path(display[i]).stem().string();
       if (name.empty()) name = "input";
       DumpDebugOutput(FLAGS_debug_dir, name, res, order);
     }
@@ -829,14 +887,19 @@ int main(int argc, char *argv[]) {
     for (const auto &item : items) {
       std::string content;
       for (const auto &l : item.lines) content += l + "\n";
+      const bool from_url = IsUrl(item.display);
       fs::path src(item.display);
-      std::string stem = src.stem().string();
+      std::string stem = from_url ? UrlStem(item.display)
+                                  : src.stem().string();
       if (stem == "(clipboard)") stem = "clipboard";
       fs::path out_file;
       if (out_dir.empty()) {
         fs::path parent;
         if (from_clipboard) {
           parent = DocumentsDir();
+        } else if (from_url) {
+          // A URL has no local input directory; write next to the cwd.
+          parent = fs::current_path();
         } else {
           parent = src.parent_path();
           if (parent == tmp_dir) parent = fs::current_path();
